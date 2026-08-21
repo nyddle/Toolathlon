@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Run Toolathlon locally (containerized) against the gigachat-10b-reasoning
+# checkpoint served behind a tuna.am tunnel with X-Token authentication.
+#
+# The endpoint is OpenAI-compatible but authenticates with an `X-Token`
+# header, while Toolathlon's scaffold sends `Authorization: Bearer`. We bridge
+# that with scripts/xtoken_proxy.py: a tiny localhost proxy that injects
+# X-Token from $GIGACHAT_TOKEN (and skip_special_tokens=false into request
+# bodies, matching how the endpoint is meant to be called).
+#
+# Prerequisites:
+#   - GIGACHAT_TOKEN exported in the environment
+#   - docker daemon running, toolathlon task image pulled
+#     (bash global_preparation/pull_toolathlon_image.sh)
+#   - env installed (bash global_preparation/install_env_minimal.sh false)
+#
+# Usage:
+#   bash scripts/run_10b_reasoning_local.sh smoke                       # test completion through the proxy
+#   bash scripts/run_10b_reasoning_local.sh single finalpool/find-alita-paper
+#
+# Overrides (env vars):
+#   UPSTREAM_URL       endpoint base URL (default: https://krestnikov-10b-reasoning.ru.tuna.am)
+#   MODEL_NAME         model name sent in requests (default: gigachat-10b-reasoning)
+#   XTOKEN_PROXY_PORT  local proxy port (default: 8090)
+#   DUMP_PATH          results dir (default: ./dumps/<model>)
+#   MAX_STEPS          max agent steps for single runs (default: 100)
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+COMMAND="${1:-smoke}"
+
+UPSTREAM_URL="${UPSTREAM_URL:-https://krestnikov-10b-reasoning.ru.tuna.am}"
+MODEL_NAME="${MODEL_NAME:-gigachat-10b-reasoning}"
+XTOKEN_PROXY_PORT="${XTOKEN_PROXY_PORT:-8090}"
+DUMP_PATH="${DUMP_PATH:-./dumps/${MODEL_NAME}}"
+MAX_STEPS="${MAX_STEPS:-100}"
+PROXY_URL="http://127.0.0.1:${XTOKEN_PROXY_PORT}"
+
+if [[ -z "${GIGACHAT_TOKEN:-}" ]]; then
+    echo "ERROR: GIGACHAT_TOKEN is not set" >&2
+    exit 1
+fi
+
+PROXY_PID=""
+start_proxy() {
+    if curl -sf "$PROXY_URL/health" >/dev/null 2>&1; then
+        echo "[proxy] xtoken proxy already running on $PROXY_URL, reusing it"
+        return
+    fi
+    mkdir -p "$DUMP_PATH"
+    echo "[proxy] Starting xtoken proxy on $PROXY_URL -> $UPSTREAM_URL"
+    python3 scripts/xtoken_proxy.py \
+        --upstream "$UPSTREAM_URL" \
+        --port "$XTOKEN_PROXY_PORT" \
+        >"$DUMP_PATH/xtoken_proxy.log" 2>&1 &
+    PROXY_PID=$!
+    trap '[[ -n "$PROXY_PID" ]] && kill "$PROXY_PID" 2>/dev/null || true' EXIT
+    for _ in $(seq 1 15); do
+        curl -sf "$PROXY_URL/health" >/dev/null 2>&1 && return
+        if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+            echo "ERROR: xtoken proxy exited, see $DUMP_PATH/xtoken_proxy.log" >&2
+            tail -10 "$DUMP_PATH/xtoken_proxy.log" >&2 || true
+            exit 1
+        fi
+        sleep 1
+    done
+    echo "ERROR: xtoken proxy did not become healthy" >&2
+    exit 1
+}
+
+smoke_test() {
+    echo "[smoke] Test completion via $PROXY_URL/v1 (model: $MODEL_NAME)"
+    local response
+    if ! response=$(curl -sf -m 300 "$PROXY_URL/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer dummy" \
+        -d "{\"model\": \"$MODEL_NAME\", \"messages\": [{\"role\": \"user\", \"content\": \"Сколько будет 17*23? Ответь одним числом.\"}], \"max_tokens\": 2048}"); then
+        echo "ERROR: completion failed — check GIGACHAT_TOKEN and that the tunnel is up." >&2
+        echo "Proxy log tail ($DUMP_PATH/xtoken_proxy.log):" >&2
+        tail -10 "$DUMP_PATH/xtoken_proxy.log" >&2 || true
+        exit 1
+    fi
+    echo "$response" | python3 -c "import json,sys; r=json.load(sys.stdin); print('model answer:', r['choices'][0]['message']['content'])"
+    echo "[smoke] OK"
+}
+
+start_proxy
+
+export TOOLATHLON_OPENAI_BASE_URL="$PROXY_URL/v1"
+export TOOLATHLON_OPENAI_API_KEY="dummy"
+
+case "$COMMAND" in
+    smoke)
+        smoke_test
+        ;;
+    single)
+        TASK="${2:?Usage: $0 single <domain/task-name>, e.g. finalpool/find-alita-paper}"
+        echo "[eval] Running task $TASK with model $MODEL_NAME"
+        bash scripts/run_single_containerized.sh "$TASK" quickstart "$DUMP_PATH" "$MODEL_NAME" unified "$MAX_STEPS"
+        ;;
+    *)
+        echo "Usage: $0 {smoke|single <domain/task-name>}" >&2
+        exit 1
+        ;;
+esac
