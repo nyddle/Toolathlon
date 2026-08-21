@@ -122,6 +122,17 @@ case "$COMMAND" in
                 continue
             fi
             echo "[batch] ==> $TASK"
+            # The docker daemon can die between tasks on sandboxed hosts
+            # (session pause/resume); restart it if it is gone.
+            if ! docker info >/dev/null 2>&1; then
+                echo "[batch] docker daemon not responding, restarting dockerd..."
+                dockerd >> "$DUMP_PATH/dockerd.log" 2>&1 &
+                for _ in $(seq 1 30); do
+                    docker info >/dev/null 2>&1 && break
+                    sleep 2
+                done
+                docker info >/dev/null 2>&1 || { echo "[batch] ERROR: dockerd did not come back" >&2; exit 1; }
+            fi
             set +e
             bash scripts/run_single_containerized.sh "$TASK" quickstart "$DUMP_PATH" "$MODEL_NAME" unified "$MAX_STEPS" \
                 > "$DUMP_PATH/${TASK//\//_}.run.log" 2>&1
