@@ -110,8 +110,55 @@ case "$COMMAND" in
         echo "[eval] Running task $TASK with model $MODEL_NAME"
         bash scripts/run_single_containerized.sh "$TASK" quickstart "$DUMP_PATH" "$MODEL_NAME" unified "$MAX_STEPS"
         ;;
+    batch)
+        TASK_LIST="${2:?Usage: $0 batch <file with domain/task-name per line>}"
+        RESULTS_FILE="$DUMP_PATH/batch_results.tsv"
+        mkdir -p "$DUMP_PATH"
+        echo "[batch] Running $(grep -c . "$TASK_LIST") tasks, results -> $RESULTS_FILE"
+        while IFS= read -r TASK; do
+            [[ -z "$TASK" || "$TASK" == \#* ]] && continue
+            if grep -q "^$TASK	" "$RESULTS_FILE" 2>/dev/null; then
+                echo "[batch] $TASK already in results, skipping"
+                continue
+            fi
+            echo "[batch] ==> $TASK"
+            set +e
+            bash scripts/run_single_containerized.sh "$TASK" quickstart "$DUMP_PATH" "$MODEL_NAME" unified "$MAX_STEPS" \
+                > "$DUMP_PATH/${TASK//\//_}.run.log" 2>&1
+            rc=$?
+            set -e
+            eval_json="$DUMP_PATH/$TASK/eval_res.json"
+            if [[ -f "$eval_json" ]]; then
+                verdict=$(python3 -c "import json;print('PASS' if json.load(open('$eval_json')).get('pass') else 'FAIL')" 2>/dev/null || echo "ERROR")
+            else
+                verdict="NO_RESULT"
+            fi
+            printf '%s\t%s\trc=%s\n' "$TASK" "$verdict" "$rc" | tee -a "$RESULTS_FILE"
+        done < "$TASK_LIST"
+        echo "[batch] Done. Summary:"
+        sort "$RESULTS_FILE" | awk -F'\t' '{c[$2]++} END {for (k in c) print k, c[k]}'
+        ;;
+    service)
+        # Full benchmark via the public Toolathlon eval service (private mode:
+        # the service tunnels LLM calls back to the local xtoken proxy over
+        # WebSocket). Run this from a machine that can reach the service's
+        # plain-HTTP ports (8080/8081) — corporate/cloud egress proxies that
+        # only allow HTTPS CONNECT will block it.
+        SERVER_HOST="${SERVER_HOST:-47.253.6.47}"
+        uv run python eval_client.py run \
+            --mode private \
+            --base-url "$PROXY_URL/v1" \
+            --model-name "$MODEL_NAME" \
+            --output-dir "$DUMP_PATH/service_results" \
+            --server-host "$SERVER_HOST" \
+            --server-port "${SERVER_PORT:-8080}" \
+            --ws-proxy-port "${WS_PROXY_PORT:-8081}" \
+            --api-key dummy \
+            --workers "${WORKERS:-10}" \
+            "${@:2}"
+        ;;
     *)
-        echo "Usage: $0 {smoke|single <domain/task-name>}" >&2
+        echo "Usage: $0 {smoke|single <domain/task-name>|batch <task-list-file>|service}" >&2
         exit 1
         ;;
 esac
