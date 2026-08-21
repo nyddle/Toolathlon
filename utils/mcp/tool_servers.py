@@ -81,6 +81,22 @@ class MCPServerManager:
             if os.geteuid() == 0:
                 params['args'].append('--no-sandbox')
 
+        # The MCP SDK spawns stdio servers with a minimal whitelisted
+        # environment, so egress-proxy settings never reach them and any
+        # outbound HTTPS from a server fails on hosts that require the proxy.
+        # Pass these through explicitly whenever they are set on the host;
+        # a no-op everywhere else. Explicit per-server env from yaml wins.
+        if server_type == 'stdio':
+            passthrough_vars = (
+                'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+                'http_proxy', 'https_proxy', 'no_proxy',
+                'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
+                'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS',
+            )
+            inherited = {v: os.environ[v] for v in passthrough_vars if v in os.environ}
+            if inherited:
+                params['env'] = {**inherited, **(params.get('env') or {})}
+
         # Create server instance
         kwargs = {
             'name': server_name,
