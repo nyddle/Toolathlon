@@ -137,6 +137,21 @@ if [ ! -z "${TOOLATHLON_OPENAI_API_KEY+x}" ]; then
     echo "Detected host TOOLATHLON_OPENAI_API_KEY, will pass into container"
 fi
 
+# Optionally forward egress-proxy env vars into the task container. Needed on
+# hosts where outbound HTTPS must go through a local proxy (the container uses
+# host networking, so a 127.0.0.1 proxy address stays reachable inside).
+# Enable with TOOLATHLON_FORWARD_PROXY_ENV=1; point TOOLATHLON_CA_BUNDLE at a
+# full CA bundle (system CAs + the proxy's CA) to make TLS verification work
+# for python/node/curl inside the container.
+if [ "${TOOLATHLON_FORWARD_PROXY_ENV:-0}" = "1" ]; then
+    for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+        if [ ! -z "${!proxy_var+x}" ]; then
+            EXTRA_ENV_ARGS+=("-e" "$proxy_var")
+        fi
+    done
+    echo "Forwarding proxy env vars into container (TOOLATHLON_FORWARD_PROXY_ENV=1)"
+fi
+
 # Detect TOOLATHLON_MODEL_PARAMS_FILE - will copy file and set container path later
 HOST_MODEL_PARAMS_FILE=""
 CONTAINER_MODEL_PARAMS_FILE=""
@@ -322,6 +337,19 @@ if [ -f "$NOTION_OPENAPI_PATCH" ]; then
     START_CONTAINER_ARGS+=(
         "-v" "$NOTION_OPENAPI_PATCH:/workspace/node_modules/@notionhq/notion-mcp-server/scripts/notion-openapi.json:ro"
     )
+fi
+
+# Mount the CA bundle for proxy TLS interception, if configured
+if [ ! -z "${TOOLATHLON_CA_BUNDLE:-}" ] && [ -f "${TOOLATHLON_CA_BUNDLE}" ]; then
+    CA_BUNDLE_ABS=$(readlink -f "${TOOLATHLON_CA_BUNDLE}")
+    START_CONTAINER_ARGS+=(
+        "-v" "$CA_BUNDLE_ABS:/etc/toolathlon-ca-bundle.crt:ro"
+        "-e" "SSL_CERT_FILE=/etc/toolathlon-ca-bundle.crt"
+        "-e" "REQUESTS_CA_BUNDLE=/etc/toolathlon-ca-bundle.crt"
+        "-e" "CURL_CA_BUNDLE=/etc/toolathlon-ca-bundle.crt"
+        "-e" "NODE_EXTRA_CA_CERTS=/etc/toolathlon-ca-bundle.crt"
+    )
+    echo "Mounting CA bundle into container: $CA_BUNDLE_ABS"
 fi
 
 START_CONTAINER_ARGS+=(

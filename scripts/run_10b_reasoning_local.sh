@@ -91,6 +91,16 @@ start_proxy
 export TOOLATHLON_OPENAI_BASE_URL="$PROXY_URL/v1"
 export TOOLATHLON_OPENAI_API_KEY="dummy"
 
+# On hosts where outbound HTTPS goes through a local egress proxy (e.g. remote
+# Claude Code containers), forward the proxy config into the task container so
+# MCP servers (arxiv, scholarly, ...) can reach the internet. No-op elsewhere.
+if [[ -n "${HTTPS_PROXY:-}" ]]; then
+    export TOOLATHLON_FORWARD_PROXY_ENV=1
+    if [[ -z "${TOOLATHLON_CA_BUNDLE:-}" && -f /root/.ccr/ca-bundle.crt ]]; then
+        export TOOLATHLON_CA_BUNDLE=/root/.ccr/ca-bundle.crt
+    fi
+fi
+
 case "$COMMAND" in
     smoke)
         smoke_test
